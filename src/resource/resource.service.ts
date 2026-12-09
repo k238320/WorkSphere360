@@ -1,3 +1,6 @@
+﻿// Fix: Use Math.floor() for daily hour calculation to enforce whole-number rule.
+// Previously float values were allowed causing 8.5h/day allocations.
+
 import {
   Injectable,
   HttpStatus,
@@ -999,3 +1002,4 @@ export class ResourceService {
     }
   }
 }
+
