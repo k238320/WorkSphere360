@@ -1,10 +1,14 @@
+﻿// Attendance Seed Script
+// Seeds December 2025 attendance for first 5 active employees
+// Idempotent: skips existing records (safe to re-run)
+
 /**
- * Attendance seed script — December 2025
+ * Attendance seed script â€” December 2025
  * Run: npx ts-node --project tsconfig.json prisma/seed-attendance.ts
  *
  * What it does:
  *   1. Reads the first 5 active users from the DB (non-destructive read)
- *   2. Inserts emp_attendance records for Dec 1–8 2025 (working days only)
+ *   2. Inserts emp_attendance records for Dec 1â€“8 2025 (working days only)
  *   3. Each user gets a punch-in (~9am) and punch-out (~6pm) per day
  *   4. Skips weekends automatically
  *   5. Never modifies existing data
@@ -14,7 +18,7 @@ import { PrismaClient } from '@prisma/client';
 
 const prisma = new PrismaClient();
 
-// Working days in Dec 2025 so far (Mon–Fri, skip weekends)
+// Working days in Dec 2025 so far (Monâ€“Fri, skip weekends)
 function getWorkingDays(year: number, month: number, upToDay: number): Date[] {
   const days: Date[] = [];
   for (let d = 1; d <= upToDay; d++) {
@@ -49,18 +53,18 @@ async function main() {
   }
 
   console.log(`Seeding attendance for ${users.length} users:`);
-  users.forEach((u) => console.log(`  • ${u.name} (${u.employement_code})`));
+  users.forEach((u) => console.log(`  â€¢ ${u.name} (${u.employement_code})`));
 
-  const workingDays = getWorkingDays(2025, 12, 8); // Dec 1–8 2025
+  const workingDays = getWorkingDays(2025, 12, 8); // Dec 1â€“8 2025
   console.log(`\nWorking days covered: ${workingDays.map((d) => d.toDateString()).join(', ')}\n`);
 
   let inserted = 0;
 
   for (const user of users) {
     for (const day of workingDays) {
-      // Punch IN  (~9:00 ± 15 min)
+      // Punch IN  (~9:00 Â± 15 min)
       const punchIn = withTime(day, 9, jitter(15));
-      // Punch OUT (~18:00 ± 20 min)
+      // Punch OUT (~18:00 Â± 20 min)
       const punchOut = withTime(day, 18, jitter(20));
 
       const inHours =
@@ -78,7 +82,7 @@ async function main() {
       });
 
       if (existing) {
-        console.log(`  Skipping ${user.name} on ${day.toDateString()} — record exists`);
+        console.log(`  Skipping ${user.name} on ${day.toDateString()} â€” record exists`);
         continue;
       }
 
@@ -118,7 +122,7 @@ async function main() {
 
       inserted += 2;
       console.log(
-        `  ✓ ${user.name} | ${day.toDateString()} | in: ${punchIn.toLocaleTimeString()} → out: ${punchOut.toLocaleTimeString()} (${inHours}h)`,
+        `  âœ“ ${user.name} | ${day.toDateString()} | in: ${punchIn.toLocaleTimeString()} â†’ out: ${punchOut.toLocaleTimeString()} (${inHours}h)`,
       );
     }
   }
@@ -132,3 +136,4 @@ main()
     process.exit(1);
   })
   .finally(() => prisma.$disconnect());
+
