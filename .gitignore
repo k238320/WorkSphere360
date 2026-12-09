@@ -1,0 +1,57 @@
+# compiled output
+/dist
+/node_modules
+
+# Environment files (never commit secrets)
+.env
+.env.local
+.env.development
+.env.production
+.env.staging
+
+# Uploads (user-uploaded files)
+/uploads
+
+# Excel reports / scratch files
+*.xlsx
+
+# Logs
+logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+
+# Kube / infra files
+*.yaml
+*.yml
+kubestaging.yaml
+kubeproduction.yaml
+back-end-ingress.yaml
+docker-compose.localstack.yml
+Dockerfile
+
+# OS
+.DS_Store
+
+# Tests
+/coverage
+/.nyc_output
+
+# IDEs and editors
+/.idea
+.project
+.classpath
+.c9/
+*.launch
+.settings/
+*.sublime-workspace
+
+# IDE - VSCode
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
