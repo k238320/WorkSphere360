@@ -1,3 +1,7 @@
+﻿// AI Task Generation Service
+// Routes between Claude Sonnet (primary) and Ollama/llama3.2 (fallback)
+// Controlled via ENABLE_OLLAMA environment variable
+
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -232,7 +236,7 @@ export class OllamaService {
       return await this.askClaude(text, noOfWeeks, budgetByName);
     } catch (claudeError: any) {
       this.logger.warn(
-        `Claude API failed (${claudeError?.message || claudeError}) — falling back to Ollama`,
+        `Claude API failed (${claudeError?.message || claudeError}) â€” falling back to Ollama`,
       );
       return this.askOllama(text, noOfWeeks, budgetByName);
     }
@@ -243,7 +247,7 @@ export class OllamaService {
 
     const systemPrompt =
       'Break the software SRS into implementation tasks. ' +
-      'Return valid JSON only — no markdown, no code fences, no explanation. ' +
+      'Return valid JSON only â€” no markdown, no code fences, no explanation. ' +
       'For every task, department must be copied exactly, character-for-character, from the project department names supplied by the user. ' +
       'Do not invent, abbreviate, translate, normalise, or alter department names. ' +
       'Estimate realistic hours and keep the sum for each department strictly within its supplied budget.';
@@ -527,3 +531,4 @@ export class OllamaService {
     return this.setTaskStatus(projectId, taskId, 'REJECTED');
   }
 }
+
