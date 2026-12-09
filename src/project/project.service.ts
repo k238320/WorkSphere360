@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, UnauthorizedException } from '@nestjs/common';
+import { HttpStatus, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { CreateProjectDto } from './dto/create-project.dto';
 import { UpdateProjectDto } from './dto/update-project.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -331,6 +331,9 @@ export class ProjectService {
         });
 
         const project = await this.prisma.project.findFirst({ where: { id } });
+        if (!project) {
+          throw new NotFoundException('Project not found');
+        }
         const notification_ids = [];
         for (const pm of user) {
           const replacements = {

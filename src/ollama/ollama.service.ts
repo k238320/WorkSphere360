@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { UploadService } from 'src/upload/upload.service';
@@ -17,13 +17,22 @@ type ProposedTask = {
 };
 
 @Injectable()
-export class OllamaService {
+export class OllamaService implements OnModuleInit {
   private readonly logger = new Logger(OllamaService.name);
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly uploadService: UploadService,
   ) {}
+
+  async onModuleInit() {
+    try {
+      const { created } = await this.ensureSuperAdminTaskPermissions();
+      if (created > 0) this.logger.log(`Created global task permission for ${created} super admin(s)`);
+    } catch (err: any) {
+      this.logger.warn(`Could not seed super admin task permissions: ${err?.message}`);
+    }
+  }
 
   private getDatabaseName() {
     const url = process.env.DATABASE_URL || 'mongodb://127.0.0.1:27017/dgresourcerevampdev';
@@ -217,23 +226,29 @@ export class OllamaService {
   }
 
   // Routes to Claude or Ollama based on ENABLE_OLLAMA env flag.
-  // If ENABLE_OLLAMA=false and Claude fails for any reason (no credits, network, etc.),
-  // automatically falls back to Ollama so the job never hard-fails.
+  // ENABLE_OLLAMA=true  → Ollama only (requires OLLAMA_HOST to be reachable).
+  // ENABLE_OLLAMA=false → Claude only; falls back to Ollama only when OLLAMA_HOST is explicitly set.
   async generateTasks(text: string, noOfWeeks: number, budgetByName: Record<string, number>): Promise<ProposedTask[]> {
     const useOllama = process.env.ENABLE_OLLAMA?.toLowerCase() === 'true';
 
     if (useOllama) {
-      this.logger.log('AI provider: Ollama (llama3.2) [ENABLE_OLLAMA=true]');
+      this.logger.log('AI provider: Ollama [ENABLE_OLLAMA=true]');
       return this.askOllama(text, noOfWeeks, budgetByName);
     }
 
-    this.logger.log('AI provider: Claude (Sonnet) [ENABLE_OLLAMA=false]');
+    if (!process.env.ANTHROPIC_API_KEY) {
+      throw new Error('ANTHROPIC_API_KEY is not set in environment — cannot generate tasks. Set it in .env or set ENABLE_OLLAMA=true to use Ollama instead.');
+    }
+
+    this.logger.log('AI provider: Claude [ENABLE_OLLAMA=false]');
     try {
       return await this.askClaude(text, noOfWeeks, budgetByName);
     } catch (claudeError: any) {
-      this.logger.warn(
-        `Claude API failed (${claudeError?.message || claudeError}) — falling back to Ollama`,
-      );
+      const ollamaHost = process.env.OLLAMA_HOST;
+      if (!ollamaHost) {
+        throw new Error(`Claude API failed: ${claudeError?.message || claudeError}. No OLLAMA_HOST configured for fallback. Check your ANTHROPIC_API_KEY or set OLLAMA_HOST.`);
+      }
+      this.logger.warn(`Claude API failed (${claudeError?.message || claudeError}) — falling back to Ollama at ${ollamaHost}`);
       return this.askOllama(text, noOfWeeks, budgetByName);
     }
   }
@@ -257,7 +272,7 @@ export class OllamaService {
       `Return this exact JSON shape (no markdown): {"tasks":[{"name":"...","description":"...","department":"COPY ONE EXACT DEPARTMENT NAME HERE","estimated_hours":8,"completion_date":"YYYY-MM-DD","acceptance_criteria":["..."]}]}`;
 
     const response = await client.messages.create({
-      model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5',
+      model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6',
       max_tokens: 8096,
       system: systemPrompt,
       messages: [{ role: 'user', content: userPrompt }],
@@ -290,30 +305,36 @@ export class OllamaService {
   async askOllama(text: string, noOfWeeks: number, budgetByName: Record<string, number>): Promise<ProposedTask[]> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 120000);
+    const ollamaUrl = `${process.env.OLLAMA_HOST || 'http://localhost:11434'}/api/chat`;
 
     try {
-      const response = await fetch(`${process.env.OLLAMA_HOST || 'http://localhost:11434'}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: process.env.OLLAMA_MODEL || 'llama3.2',
-          stream: false,
-          format: 'json',
-          messages: [
-            {
-              role: 'system',
-              content: 'Break the software SRS into implementation tasks. Return valid JSON only. For every task, department must be copied exactly, character-for-character, from the project department names supplied by the user. Do not invent, abbreviate, translate, normalize, or alter department names. Estimate realistic hours and keep the sum for each department within its supplied budget.',
-            },
-            {
-              role: 'user',
-              content: `Project duration: ${noOfWeeks} weeks.\nExact allowed department names and their maximum total hours (use a key exactly as written for every task department): ${JSON.stringify(budgetByName)}.\nThe only valid department values are these exact strings: ${JSON.stringify(Object.keys(budgetByName))}. Do not use any other department label. The combined estimated_hours for tasks assigned to each department must not exceed its listed maximum.\n\nSRS:\n${text.slice(0, 90000)}\n\nReturn this exact JSON shape: {"tasks":[{"name":"...","description":"...","department":"COPY ONE EXACT DEPARTMENT NAME HERE","estimated_hours":8,"completion_date":"YYYY-MM-DD","acceptance_criteria":["..."]}]}`,
-            },
-          ],
-        }),
-      });
+      let response: Response;
+      try {
+        response = await fetch(ollamaUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: process.env.OLLAMA_MODEL || 'llama3.2',
+            stream: false,
+            format: 'json',
+            messages: [
+              {
+                role: 'system',
+                content: 'Break the software SRS into implementation tasks. Return valid JSON only. For every task, department must be copied exactly, character-for-character, from the project department names supplied by the user. Do not invent, abbreviate, translate, normalize, or alter department names. Estimate realistic hours and keep the sum for each department within its supplied budget.',
+              },
+              {
+                role: 'user',
+                content: `Project duration: ${noOfWeeks} weeks.\nExact allowed department names and their maximum total hours (use a key exactly as written for every task department): ${JSON.stringify(budgetByName)}.\nThe only valid department values are these exact strings: ${JSON.stringify(Object.keys(budgetByName))}. Do not use any other department label. The combined estimated_hours for tasks assigned to each department must not exceed its listed maximum.\n\nSRS:\n${text.slice(0, 90000)}\n\nReturn this exact JSON shape: {"tasks":[{"name":"...","description":"...","department":"COPY ONE EXACT DEPARTMENT NAME HERE","estimated_hours":8,"completion_date":"YYYY-MM-DD","acceptance_criteria":["..."]}]}`,
+              },
+            ],
+          }),
+        });
+      } catch (fetchErr: any) {
+        throw new Error(`Cannot connect to Ollama at ${ollamaUrl}: ${fetchErr?.message ?? fetchErr}. Is Ollama running?`);
+      }
 
-      if (!response.ok) throw new Error(`Ollama returned ${response.status}`);
+      if (!response.ok) throw new Error(`Ollama returned HTTP ${response.status}`);
       const payload: any = await response.json();
       const content = payload?.message?.content;
       const parsed = JSON.parse(content);
@@ -467,7 +488,39 @@ export class OllamaService {
             existing_task_id: existingTaskId,
             updated_at: new Date(),
           } },
-        )) ;
+        ));
+
+        // Create task_permission rows so the task listing can find these tasks.
+        // Uses native MongoDB (no Prisma) because Prisma writes require a replica set.
+        const taskHexId = existingTaskId.toHexString();
+        const pmDetails = Array.isArray(project.project_manager_details)
+          ? (project.project_manager_details as any[])
+          : [];
+        const permissionUserIds = [
+          ...pmDetails.filter((pm) => pm?.id).map((pm) => pm.id as string),
+          ...(approvedBy ? [approvedBy] : []),
+        ];
+        const uniqueUserIds = [...new Set(permissionUserIds)];
+        if (uniqueUserIds.length) {
+          await this.withDatabase(async (db) => {
+            const col = db.collection('task_permission');
+            for (const uid of uniqueUserIds) {
+              const exists = await col.findOne({ task_id: new ObjectId(taskHexId), user_id: new ObjectId(uid) });
+              if (!exists) {
+                await col.insertOne({
+                  _id: new ObjectId(),
+                  super: false,
+                  task_id: new ObjectId(taskHexId),
+                  user_id: new ObjectId(uid),
+                  status: true,
+                  created_at: new Date(),
+                  updated_at: new Date(),
+                });
+              }
+            }
+          });
+        }
+
         usedByName[departmentName] += aiTask.estimated_hours;
         created.push(aiTask._id.toHexString());
       } catch {
@@ -478,6 +531,9 @@ export class OllamaService {
         failed.push(aiTask._id.toHexString());
       }
     }
+
+    // Ensure all super admins have their global task permission so they can see these tasks.
+    await this.ensureSuperAdminTaskPermissions();
 
     return { created, failed };
   }
@@ -525,5 +581,92 @@ export class OllamaService {
 
   async rejectTask(projectId: string, taskId: string) {
     return this.setTaskStatus(projectId, taskId, 'REJECTED');
+  }
+
+  // All task_permission writes use native MongoDB — Prisma write ops require a replica set.
+  async ensureSuperAdminTaskPermissions(): Promise<{ created: number }> {
+    const superAdmins = await this.prisma.user.findMany({
+      where: { super: true },
+      select: { id: true },
+    });
+
+    let created = 0;
+    await this.withDatabase(async (db) => {
+      const col = db.collection('task_permission');
+      for (const admin of superAdmins) {
+        const uid = new ObjectId(admin.id);
+        const existing = await col.findOne({ user_id: uid, super: true });
+        if (!existing) {
+          await col.insertOne({
+            _id: new ObjectId(),
+            user_id: uid,
+            super: true,
+            status: true,
+            created_at: new Date(),
+            updated_at: new Date(),
+          });
+          created++;
+        }
+      }
+    });
+    return { created };
+  }
+
+  async backfillPermissions(projectId: string, userId: string): Promise<{ backfilled: number }> {
+    const createdAiTasks = await this.withDatabase((db) =>
+      db.collection('ai_project_task').find({
+        project_id: this.toObjectId(projectId),
+        ai_status: 'CREATED',
+        existing_task_id: { $exists: true, $ne: null },
+      }).toArray(),
+    ) as any[];
+
+    if (!createdAiTasks.length) {
+      await this.ensureSuperAdminTaskPermissions();
+      return { backfilled: 0 };
+    }
+
+    const project = await this.prisma.project.findUnique({ where: { id: projectId } });
+    if (!project) return { backfilled: 0 };
+
+    const pmDetails = Array.isArray(project.project_manager_details)
+      ? (project.project_manager_details as any[])
+      : [];
+    const baseUserIds = [
+      ...pmDetails.filter((pm) => pm?.id).map((pm) => pm.id as string),
+      ...(userId ? [userId] : []),
+    ];
+    const uniqueUserIds = [...new Set(baseUserIds)];
+
+    let backfilled = 0;
+    await this.withDatabase(async (db) => {
+      const col = db.collection('task_permission');
+      for (const aiTask of createdAiTasks) {
+        const taskObjId: ObjectId = aiTask.existing_task_id instanceof ObjectId
+          ? aiTask.existing_task_id
+          : new ObjectId(String(aiTask.existing_task_id));
+
+        for (const uid of uniqueUserIds) {
+          const exists = await col.findOne({ task_id: taskObjId, user_id: new ObjectId(uid) });
+          if (!exists) {
+            await col.insertOne({
+              _id: new ObjectId(),
+              super: false,
+              task_id: taskObjId,
+              user_id: new ObjectId(uid),
+              status: true,
+              created_at: new Date(),
+              updated_at: new Date(),
+            });
+            backfilled++;
+          }
+        }
+      }
+    });
+
+    // Ensure all super admins have their global task permission row.
+    await this.ensureSuperAdminTaskPermissions();
+
+    return { backfilled };
   }
 }
