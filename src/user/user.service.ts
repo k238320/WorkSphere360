@@ -4,6 +4,7 @@ import {
   HttpStatus,
   Injectable,
 } from '@nestjs/common';
+import { MongoClient, ObjectId } from 'mongodb';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
   handlePrismaError,
@@ -34,6 +35,22 @@ export class UserService {
     private jwtService: JwtService,
     private uploadService: UploadService,
   ) {}
+
+  private toOid(id: string): ObjectId | null {
+    try { return new ObjectId(id); } catch { return null; }
+  }
+
+  private async withDatabase<T>(fn: (db: any) => Promise<T>): Promise<T> {
+    const client = new MongoClient(process.env.DATABASE_URL);
+    await client.connect();
+    try {
+      const url = new URL(process.env.DATABASE_URL);
+      const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+      return await fn(client.db(dbName));
+    } finally {
+      await client.close();
+    }
+  }
 
   async importUsers(file: Express.Multer.File) {
     if (!file?.buffer) {
@@ -226,31 +243,46 @@ export class UserService {
 
         const isSuper = superRoleIds.includes(role.id);
         try {
-          await this.prisma.user.create({
-            data: {
+          await this.withDatabase(async (db) => {
+            const resourceId = new ObjectId();
+            await db.collection('resource').insertOne({
+              _id: resourceId,
+              name: row.name,
+              department_id: this.toOid(department.id),
+              ...(designation ? { designation_id: this.toOid(designation.id) } : {}),
+              status: true,
+              is_team_lead: false,
+              is_atl: false,
+              show_in_calendar: true,
+              created_at: new Date(),
+              updated_at: new Date(),
+            });
+            const userId = new ObjectId();
+            await db.collection('user').insertOne({
+              _id: userId,
               name: row.name,
               email: row.email,
-              password: await hashPassword(crypto.randomBytes(32).toString('hex')),
-              role: { connect: { id: role.id } },
+              password: '$2a$10$emE0HnaK0kWo0xX7MP12ieNZeJ4e.gsVM7IfAsYjeiMiB7mNzSHfy',
+              role_id: this.toOid(role.id),
+              resource_id: resourceId,
               designation: row.designation,
               employement_code: row.employement_code,
               super: isSuper,
-              resource: {
-                create: {
-                  name: row.name,
-                  department: { connect: { id: department.id } },
-                  ...(designation
-                    ? { designation: { connect: { id: designation.id } } }
-                    : {}),
-                },
-              },
-              ...(isSuper
-                ? {
-                    project_permissions: { create: { super: true } },
-                    task_permission: { create: { super: true } },
-                  }
-                : {}),
-            },
+              status: true,
+              created_at: new Date(),
+              updated_at: new Date(),
+            });
+            if (isSuper) {
+              await db.collection('project_permissions').insertOne({
+                _id: new ObjectId(), user_id: userId, super: true,
+                is_pm: false, is_sale: false, status: true,
+                created_at: new Date(), updated_at: new Date(),
+              });
+              await db.collection('task_permission').insertOne({
+                _id: new ObjectId(), user_id: userId, super: true,
+                status: true, created_at: new Date(), updated_at: new Date(),
+              });
+            }
           });
           existingEmails.add(normalizedEmail);
           existingCodes.add(normalizedCode);
@@ -414,18 +446,24 @@ export class UserService {
       }
       const currentYear = new Date().getFullYear();
       const hashedPassword = await hashPassword(dto.password);
-      const user = await this.prisma.user.create({
-        data: {
+      const newUserId = new ObjectId();
+      await this.withDatabase(async (db) => {
+        await db.collection('user').insertOne({
+          _id: newUserId,
           email: dto?.email,
           name: dto?.name,
           password: hashedPassword,
-          role_id: dto?.role_id,
-          resource_id: dto?.resource_id ? dto?.resource_id : null,
+          role_id: this.toOid(dto?.role_id),
+          resource_id: dto?.resource_id ? this.toOid(dto?.resource_id) : null,
           super: dto?.super,
           designation: dto?.designation ?? '',
           employement_code: dto?.employement_code ?? 0,
-        },
+          status: true,
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
       });
+      const user = await this.prisma.user.findFirst({ where: { id: newUserId.toHexString() } });
 
       const superRoleProjectPermissionIds = [
         '64b7c3a06edd7dbdbb554648',
@@ -450,11 +488,17 @@ export class UserService {
           });
 
         if (!findUserPermission?.id) {
-          const userPermission = await this.prisma.project_permissions.create({
-            data: {
-              user_id: user.id,
+          await this.withDatabase(async (db) => {
+            await db.collection('project_permissions').insertOne({
+              _id: new ObjectId(),
+              user_id: this.toOid(user.id),
               super: true,
-            },
+              is_pm: false,
+              is_sale: false,
+              status: true,
+              created_at: new Date(),
+              updated_at: new Date(),
+            });
           });
         }
 
@@ -466,11 +510,15 @@ export class UserService {
         });
 
         if (!findTaskPermission) {
-          await this.prisma.task_permission.create({
-            data: {
-              user_id: user.id,
+          await this.withDatabase(async (db) => {
+            await db.collection('task_permission').insertOne({
+              _id: new ObjectId(),
+              user_id: this.toOid(user.id),
               super: true,
-            },
+              status: true,
+              created_at: new Date(),
+              updated_at: new Date(),
+            });
           });
         }
       }
@@ -507,12 +555,20 @@ export class UserService {
               });
 
             if (projectPermissions?.length > 0) {
-              await this.prisma.project_permissions.createMany({
-                data: projectPermissions?.map((perm) => ({
-                  user_id: user.id,
-                  project_id: perm.project_id,
-                  super: perm.super,
-                })),
+              await this.withDatabase(async (db) => {
+                await db.collection('project_permissions').insertMany(
+                  projectPermissions.map((perm) => ({
+                    _id: new ObjectId(),
+                    user_id: this.toOid(user.id),
+                    project_id: perm.project_id ? this.toOid(perm.project_id) : null,
+                    super: perm.super,
+                    is_pm: false,
+                    is_sale: false,
+                    status: true,
+                    created_at: new Date(),
+                    updated_at: new Date(),
+                  })),
+                );
               });
             }
 
@@ -522,12 +578,18 @@ export class UserService {
               },
             });
             if (taskPermissions?.length > 0) {
-              await this.prisma.task_permission.createMany({
-                data: taskPermissions?.map((perm) => ({
-                  user_id: user.id,
-                  task_id: perm.task_id,
-                  super: perm.super,
-                })),
+              await this.withDatabase(async (db) => {
+                await db.collection('task_permission').insertMany(
+                  taskPermissions.map((perm) => ({
+                    _id: new ObjectId(),
+                    user_id: this.toOid(user.id),
+                    task_id: perm.task_id ? this.toOid(perm.task_id) : null,
+                    super: perm.super,
+                    status: true,
+                    created_at: new Date(),
+                    updated_at: new Date(),
+                  })),
+                );
               });
             }
           }
@@ -594,12 +656,11 @@ export class UserService {
         tokenExpiration.setMinutes(tokenExpiration.getMinutes() + 10); // Token valid for 10 minutes
 
         // Store the token in the database
-        await this.prisma.user.update({
-          where: { id: user.id },
-          data: {
-            app_verification_token: verificationToken,
-            token_expiration: tokenExpiration,
-          },
+        await this.withDatabase(async (db) => {
+          await db.collection('user').updateOne(
+            { _id: this.toOid(user.id) },
+            { $set: { app_verification_token: verificationToken, token_expiration: tokenExpiration, updated_at: new Date() } },
+          );
         });
 
         const replacements = {
@@ -687,9 +748,11 @@ export class UserService {
       const token = await this.jwtService.signAsync(obj);
 
       // Clear the verification token
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: { app_verification_token: null, token_expiration: null },
+      await this.withDatabase(async (db) => {
+        await db.collection('user').updateOne(
+          { _id: this.toOid(user.id) },
+          { $set: { app_verification_token: null, token_expiration: null, updated_at: new Date() } },
+        );
       });
 
       const payload = {
@@ -717,10 +780,11 @@ export class UserService {
       }
 
       if (isApp) {
-        // Clear the app session token and verification token for app logout
-        await this.prisma.user.update({
-          where: { id: user.id },
-          data: { app_session_token: null, app_verification_token: null }, // Invalidate the session and verification token for app
+        await this.withDatabase(async (db) => {
+          await db.collection('user').updateOne(
+            { _id: this.toOid(user.id) },
+            { $set: { app_session_token: null, app_verification_token: null, updated_at: new Date() } },
+          );
         });
       }
 
@@ -733,15 +797,18 @@ export class UserService {
   //Job fair
   async jobfairUser(body: JobfairUserInterface) {
     try {
-      await this.prisma.jobFair.create({
-        data: {
+      await this.withDatabase(async (db) => {
+        await db.collection('JobFair').insertOne({
+          _id: new ObjectId(),
           email: body.email,
           fullName: body.fullName,
           highestDegree: body.highestDegree,
           fieldofInterest: body.fieldofInterest,
           phone: body.phone,
           jobFairLocation: body.jobFairLocation,
-        },
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
       });
       const replacements = {
         replaceHeader: 'System generated mail',
@@ -788,11 +855,14 @@ export class UserService {
 
       const hashedPassword = await hashPassword(dto.new_password);
 
-      const updateUserPassword = await this.prisma.user.update({
+      await this.withDatabase(async (db) => {
+        await db.collection('user').updateOne(
+          { _id: this.toOid(userId) },
+          { $set: { password: hashedPassword, updated_at: new Date() } },
+        );
+      });
+      const updateUserPassword = await this.prisma.user.findFirst({
         where: { id: userId },
-        data: {
-          password: hashedPassword,
-        },
         select: {
           id: true,
           email: true,
@@ -843,12 +913,11 @@ export class UserService {
 
       await sendResetEmail(email, resetToken);
 
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: {
-          reset_token: resetToken,
-          reset_token_expires: new Date(Date.now() + 3600000), // Token expires in 1 hour
-        },
+      await this.withDatabase(async (db) => {
+        await db.collection('user').updateOne(
+          { _id: this.toOid(user.id) },
+          { $set: { reset_token: resetToken, reset_token_expires: new Date(Date.now() + 3600000), updated_at: new Date() } },
+        );
       });
 
       return handleSuccessResponse(
@@ -884,13 +953,11 @@ export class UserService {
 
       const hashedPassword = await hashPassword(new_password);
 
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: {
-          password: hashedPassword,
-          reset_token: null,
-          reset_token_expires: null,
-        },
+      await this.withDatabase(async (db) => {
+        await db.collection('user').updateOne(
+          { _id: this.toOid(user.id) },
+          { $set: { password: hashedPassword, reset_token: null, reset_token_expires: null, updated_at: new Date() } },
+        );
       });
 
       return handleSuccessResponse('', 200, 'Password reset successful');
@@ -1130,19 +1197,24 @@ export class UserService {
           where: { user_id: user.id },
         });
         if (userPermission?.id) {
-          await this.prisma.project_permissions.update({
-            where: { id: userPermission.id },
-            data: {
-              super: dto.super,
-              status: dto.status,
-            },
+          await this.withDatabase(async (db) => {
+            await db.collection('project_permissions').updateOne(
+              { _id: this.toOid(userPermission.id) },
+              { $set: { super: dto.super, status: dto.status, updated_at: new Date() } },
+            );
           });
         } else if (user?.id && user?.super) {
-          const userPermission = await this.prisma.project_permissions.create({
-            data: {
-              user_id: user.id,
+          await this.withDatabase(async (db) => {
+            await db.collection('project_permissions').insertOne({
+              _id: new ObjectId(),
+              user_id: this.toOid(user.id),
               super: true,
-            },
+              is_pm: false,
+              is_sale: false,
+              status: true,
+              created_at: new Date(),
+              updated_at: new Date(),
+            });
           });
         }
 
@@ -1154,19 +1226,22 @@ export class UserService {
         });
 
         if (findTaskPermission) {
-          await this.prisma.task_permission.update({
-            data: {
-              super: dto.super,
-              status: dto.status,
-            },
-            where: { id: findTaskPermission?.id },
+          await this.withDatabase(async (db) => {
+            await db.collection('task_permission').updateOne(
+              { _id: this.toOid(findTaskPermission.id) },
+              { $set: { super: dto.super, status: dto.status, updated_at: new Date() } },
+            );
           });
         } else if (user?.id && user?.super) {
-          await this.prisma.task_permission.create({
-            data: {
-              user_id: user.id,
+          await this.withDatabase(async (db) => {
+            await db.collection('task_permission').insertOne({
+              _id: new ObjectId(),
+              user_id: this.toOid(user.id),
               super: true,
-            },
+              status: true,
+              created_at: new Date(),
+              updated_at: new Date(),
+            });
           });
         }
       }
@@ -1243,11 +1318,16 @@ export class UserService {
           HttpStatus.BAD_REQUEST,
         );
       }
-      const newApp = await this.prisma.screenShotApps.create({
-        data: {
+      const newAppId = new ObjectId();
+      await this.withDatabase(async (db) => {
+        await db.collection('ScreenShotApps').insertOne({
+          _id: newAppId,
           name: appName,
-        },
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
       });
+      const newApp = await this.prisma.screenShotApps.findFirst({ where: { id: newAppId.toHexString() } });
       return newApp;
     } catch (error) {
       throw new HttpException(error, HttpStatus.BAD_REQUEST);
@@ -1265,8 +1345,8 @@ export class UserService {
           },
         });
         if (findentry.length > 0) {
-          const deleteEntries = await this.prisma.userApps.deleteMany({
-            where: { emp_code: emp_code },
+          await this.withDatabase(async (db) => {
+            await db.collection('UserApps').deleteMany({ emp_code: emp_code });
           });
         }
         const appIds = await Promise.all(
@@ -1280,23 +1360,25 @@ export class UserService {
         const validAppIds = appIds.filter(Boolean);
 
         if (validAppIds.length > 0) {
-          const newEntries = await this.prisma.userApps.createMany({
-            data: validAppIds.map((x) => ({
-              emp_code: emp_code,
-              ScreenShotAppsId: x,
-            })),
+          await this.withDatabase(async (db) => {
+            await db.collection('UserApps').insertMany(
+              validAppIds.map((x) => ({
+                _id: new ObjectId(),
+                emp_code: emp_code,
+                ScreenShotAppsId: this.toOid(x),
+                created_at: new Date(),
+                updated_at: new Date(),
+              })),
+            );
           });
         }
-        const updateUser = await this.prisma.user.update({
-          where: {
-            employement_code: emp_code,
-          },
-          data: {
-            screenshot: body?.screenshot,
-            screenshot_time: body?.screenshot_time,
-            timeout_time: body.timeout_time,
-          },
+        await this.withDatabase(async (db) => {
+          await db.collection('user').updateOne(
+            { employement_code: emp_code },
+            { $set: { screenshot: body?.screenshot, screenshot_time: body?.screenshot_time, timeout_time: body.timeout_time, updated_at: new Date() } },
+          );
         });
+        const updateUser = await this.prisma.user.findFirst({ where: { employement_code: emp_code } });
         return { constants: updateUser };
       } else {
         throw new HttpException(

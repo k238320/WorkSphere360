@@ -32,6 +32,11 @@ export class NotificationController {
     return this.notificationService.create(CreateNotification, request);
   }
 
+  @Get(':id')
+  markRead(@Param('id') id: string) {
+    return this.notificationService.updateRead(id);
+  }
+
   @Put(':id')
   update(@Param('id') id: string) {
     return this.notificationService.updateRead(id);

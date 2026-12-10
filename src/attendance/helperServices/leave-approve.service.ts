@@ -1,7 +1,23 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { MongoClient, ObjectId } from 'mongodb';
 import { CreateNotificationDto } from 'src/notification/dto/create-notificatio.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { sendNotification } from 'src/utils/helper';
+
+function toOid(id: string): ObjectId | null {
+  try { return new ObjectId(id); } catch { return null; }
+}
+async function withDb<T>(fn: (db: any) => Promise<T>): Promise<T> {
+  const client = new MongoClient(process.env.DATABASE_URL);
+  await client.connect();
+  try {
+    const url = new URL(process.env.DATABASE_URL);
+    const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+    return await fn(client.db(dbName));
+  } finally {
+    await client.close();
+  }
+}
 
 @Injectable()
 export class LeaveApproveService {
@@ -60,12 +76,12 @@ export class LeaveApproveService {
         }
       });
 
-      await this.prisma.emp_attendance.deleteMany({
-        where: {
+      await withDb(async (db) => {
+        await db.collection('emp_attendance').deleteMany({
           emp_code: dto.employement_code?.toString(),
-          created_at: { gte: start_date, lte: end_date },
-          OR: [{ is_late: true }, { is_halfday: true }, { is_fullday: true }],
-        },
+          created_at: { $gte: new Date(start_date), $lte: new Date(end_date) },
+          $or: [{ is_late: true }, { is_halfday: true }, { is_fullday: true }],
+        });
       });
 
       if (user?.id) {
@@ -117,9 +133,11 @@ export class LeaveApproveService {
                   monthlyRecord.late_count - lateRecords.length,
                 );
 
-                await this.prisma.monthly_leave_record.update({
-                  where: { id: monthlyRecord.id },
-                  data: { late_count: updatedLateCount },
+                await withDb(async (db) => {
+                  await db.collection('monthly_leave_record').updateOne(
+                    { _id: toOid(monthlyRecord.id) },
+                    { $set: { late_count: updatedLateCount } },
+                  );
                 });
 
                 lateCount -= Math.min(lateCount, lateRecords.length);
@@ -135,9 +153,11 @@ export class LeaveApproveService {
                   monthlyRecord.deduction_leaves - 0.5 * halfDayRecords.length,
                 );
 
-                await this.prisma.monthly_leave_record.update({
-                  where: { id: monthlyRecord.id },
-                  data: { deduction_leaves: updatedHalfDayCount },
+                await withDb(async (db) => {
+                  await db.collection('monthly_leave_record').updateOne(
+                    { _id: toOid(monthlyRecord.id) },
+                    { $set: { deduction_leaves: updatedHalfDayCount } },
+                  );
                 });
 
                 totalLeaveDeduction += 0.5 * halfDayRecords.length;
@@ -152,9 +172,11 @@ export class LeaveApproveService {
                   monthlyRecord.deduction_leaves - fullDayRecords.length,
                 );
 
-                await this.prisma.monthly_leave_record.update({
-                  where: { id: monthlyRecord.id },
-                  data: { deduction_leaves: updatedFullDayCount },
+                await withDb(async (db) => {
+                  await db.collection('monthly_leave_record').updateOne(
+                    { _id: toOid(monthlyRecord.id) },
+                    { $set: { deduction_leaves: updatedFullDayCount } },
+                  );
                 });
 
                 totalLeaveDeduction += fullDayRecords.length;
@@ -167,11 +189,11 @@ export class LeaveApproveService {
             existingYearlyLeaveRecord.remaining_leaves + totalLeaveDeduction,
           );
 
-          await this.prisma.yearlyLeaveRecord.update({
-            where: { id: existingYearlyLeaveRecord.id },
-            data: {
-              remaining_leaves: updatedRemainingLeaves,
-            },
+          await withDb(async (db) => {
+            await db.collection('YearlyLeaveRecord').updateOne(
+              { _id: toOid(existingYearlyLeaveRecord.id) },
+              { $set: { remaining_leaves: updatedRemainingLeaves, updatedAt: new Date() } },
+            );
           });
         }
       }
@@ -187,35 +209,27 @@ export class LeaveApproveService {
   ) {
     let count;
     if (dto?.leaveTypeId == '6' || dto?.leaveTypeId == '5') {
-      count = await this.prisma.emp_leaves.updateMany({
-        where: {
-          employement_code: dto?.employement_code,
-          leaveTypeId: dto?.leaveTypeId,
-          leave_status: 'PENDING',
-        },
-        data: {
-          reason_rejection: dto.reason,
-          leave_status: status,
-          approvedBy: user.id,
-        },
+      await withDb(async (db) => {
+        count = await db.collection('emp_leaves').updateMany(
+          { employement_code: dto?.employement_code, leaveTypeId: dto?.leaveTypeId, leave_status: 'PENDING' },
+          { $set: { reason_rejection: dto.reason, leave_status: status, approvedBy: toOid(user.id) } },
+        );
       });
     } else {
-      count = await this.prisma.emp_leaves.updateMany({
-        where: {
-          employement_code: dto?.employement_code,
-          start_date: { gte: start_date },
-          end_date: { lte: end_date },
-          leave_status: 'PENDING',
-        },
-        data: {
-          reason_rejection: dto.reason,
-          leave_status: status,
-          approvedBy: user.id,
-        },
+      await withDb(async (db) => {
+        count = await db.collection('emp_leaves').updateMany(
+          {
+            employement_code: dto?.employement_code,
+            start_date: { $gte: new Date(start_date) },
+            end_date: { $lte: new Date(end_date) },
+            leave_status: 'PENDING',
+          },
+          { $set: { reason_rejection: dto.reason, leave_status: status, approvedBy: toOid(user.id) } },
+        );
       });
     }
 
-    return count;
+    return { count: count?.modifiedCount ?? 0 };
   }
 
   async fetchLeaveRecords(dto: any, start_date: string, end_date: string) {
@@ -403,11 +417,11 @@ export class LeaveApproveService {
       const updateHours = perDateAllocationIds.find(
         (y) => y.project_id == t_hours.project_id,
       );
-      await this.prisma.project_consumed_hours.update({
-        where: { id: t_hours.id },
-        data: {
-          consumed_hours: t_hours.consumed_hours - updateHours.task_hours,
-        },
+      await withDb(async (db) => {
+        await db.collection('project_consumed_hours').updateOne(
+          { _id: toOid(t_hours.id) },
+          { $set: { consumed_hours: t_hours.consumed_hours - updateHours.task_hours } },
+        );
       });
     }
   }
@@ -426,31 +440,38 @@ export class LeaveApproveService {
     });
 
     for (const a of filterAllocations) {
-      await this.prisma.allocation.update({
-        where: { id: a.id },
-        data: { task_hours: a.delete_hours },
+      await withDb(async (db) => {
+        await db.collection('allocation').updateOne(
+          { _id: toOid(a.id) },
+          { $set: { task_hours: a.delete_hours } },
+        );
       });
     }
   }
 
   async updatePerDateAllocations(perDayAllocations: any[]) {
-    await this.prisma.per_date_allocation.updateMany({
-      where: { id: { in: perDayAllocations.map((x) => x.id) } },
-      data: {
-        is_leave: true,
-        task_hours: 0,
-      },
+    const ids = perDayAllocations.map((x) => toOid(x.id)).filter(Boolean);
+    await withDb(async (db) => {
+      await db.collection('per_date_allocation').updateMany(
+        { _id: { $in: ids } },
+        { $set: { is_leave: true, task_hours: 0 } },
+      );
     });
   }
 
   async createPerDateAllocations(leaveRecords: any[]) {
-    await this.prisma.per_date_allocation.createMany({
-      data: leaveRecords.map((x) => ({
-        resource_id: x.resource_id,
-        date: x.start_date,
-        is_leave: true,
-        task_hours: 0,
-      })),
+    await withDb(async (db) => {
+      await db.collection('per_date_allocation').insertMany(
+        leaveRecords.map((x) => ({
+          _id: new ObjectId(),
+          resource_id: x.resource_id ? toOid(x.resource_id) : null,
+          date: new Date(x.start_date),
+          is_leave: true,
+          task_hours: 0,
+          status: true,
+          is_holiday: false,
+        })),
+      );
     });
   }
 }

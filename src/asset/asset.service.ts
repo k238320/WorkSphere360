@@ -7,53 +7,67 @@ import { AssignAssetDto } from './interface/assign-asset.interface';
 import { AssetCompliantDto } from './interface/asset-complaint.interface';
 import { CreateNotificationDto } from 'src/notification/dto/create-notificatio.dto';
 import { sendNotification } from 'src/utils/helper';
-// import { Cron } from '@nestjs/schedule';
-// import { sendEmail } from 'src/utils/helper';
+import { MongoClient, ObjectId } from 'mongodb';
 
 @Injectable()
 export class AssetService {
   constructor(private prisma: PrismaService) {}
 
+  private toOid(value: any): ObjectId | null {
+    return typeof value === 'string' && /^[0-9a-fA-F]{24}$/.test(value)
+      ? new ObjectId(value)
+      : null;
+  }
+
+  private async withDatabase<T>(fn: (db: any) => Promise<T>): Promise<T> {
+    const client = new MongoClient(process.env.DATABASE_URL);
+    await client.connect();
+    try {
+      const url = new URL(process.env.DATABASE_URL);
+      const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+      return await fn(client.db(dbName));
+    } finally {
+      await client.close();
+    }
+  }
+
   async create(dto: AssetDto) {
     try {
       const assetcount = await this.prisma.asset.findFirst({
-        where: {
-          asset_category_id: dto.asset_category_id,
-        },
-        orderBy: {
-          asset_number: 'desc',
-        },
+        where: { asset_category_id: dto.asset_category_id },
+        orderBy: { asset_number: 'desc' },
       });
 
-      if (!assetcount || assetcount == null || assetcount == undefined) {
-        const apiData: any = {
-          ...dto,
-          asset_number: 1,
-        };
-        const asset = await this.prisma.asset.create({
-          data: apiData,
-        });
-        return handleSuccessResponse(
-          'Asset Created Successfull',
-          HttpStatus.CREATED,
-          asset,
-        );
-      } else {
-        const asset_number = assetcount?.asset_number + 1;
-        const apiData: any = {
-          ...dto,
-          asset_number: asset_number,
-        };
+      const asset_number = assetcount ? assetcount.asset_number + 1 : 1;
+      const newId = new ObjectId();
 
-        const asset = await this.prisma.asset.create({
-          data: apiData,
+      await this.withDatabase(async (db) => {
+        await db.collection('asset').insertOne({
+          _id: newId,
+          asset_number,
+          location: dto.location,
+          asset_category_id: this.toOid(dto.asset_category_id),
+          vendor_id: this.toOid(dto.vendor_id),
+          cost: dto.cost,
+          approved_by: dto.approved_by,
+          purchased_date: dto.purchased_date ? new Date(dto.purchased_date) : null,
+          warranty_expiration: dto.warranty_expiration ? new Date(dto.warranty_expiration) : null,
+          expiration_date: dto.expiration_date ? new Date(dto.expiration_date) : null,
+          invoice: dto.invoice ?? null,
+          invoice2: dto.invoice2 ?? null,
+          brand: dto.brand,
+          model_number: dto.model_number,
+          specification: dto.specification ?? [],
+          assigned: false,
+          assigned_confirmed: false,
+          created_at: new Date(),
+          updated_at: new Date(),
+          status: true,
         });
-        return handleSuccessResponse(
-          'Asset Created Successfull',
-          HttpStatus.CREATED,
-          asset,
-        );
-      }
+      });
+
+      const asset = await this.prisma.asset.findFirst({ where: { id: newId.toHexString() } });
+      return handleSuccessResponse('Asset Created Successfull', HttpStatus.CREATED, asset);
     } catch (error) {
       handlePrismaError(error);
     }
@@ -135,15 +149,31 @@ export class AssetService {
 
   async update(id: string, dto: AssetDto) {
     try {
-      const asset = await this.prisma.asset.update({
-        data: dto,
-        where: { id: id },
+      await this.withDatabase(async (db) => {
+        await db.collection('asset').updateOne(
+          { _id: this.toOid(id) },
+          {
+            $set: {
+              location: dto.location,
+              asset_category_id: this.toOid(dto.asset_category_id),
+              vendor_id: this.toOid(dto.vendor_id),
+              cost: dto.cost,
+              approved_by: dto.approved_by,
+              purchased_date: dto.purchased_date ? new Date(dto.purchased_date) : null,
+              warranty_expiration: dto.warranty_expiration ? new Date(dto.warranty_expiration) : null,
+              expiration_date: dto.expiration_date ? new Date(dto.expiration_date) : null,
+              invoice: dto.invoice ?? null,
+              invoice2: dto.invoice2 ?? null,
+              brand: dto.brand,
+              model_number: dto.model_number,
+              specification: dto.specification ?? [],
+              updated_at: new Date(),
+            },
+          },
+        );
       });
-      return handleSuccessResponse(
-        'Asset Updated Successfully',
-        HttpStatus.OK,
-        asset,
-      );
+      const asset = await this.prisma.asset.findFirst({ where: { id } });
+      return handleSuccessResponse('Asset Updated Successfully', HttpStatus.OK, asset);
     } catch (error) {
       handlePrismaError(error);
     }
@@ -151,15 +181,10 @@ export class AssetService {
 
   async remove(id: string) {
     try {
-      const asset = await this.prisma.asset.delete({
-        where: { id: id },
+      await this.withDatabase(async (db) => {
+        await db.collection('asset').deleteOne({ _id: this.toOid(id) });
       });
-
-      return handleSuccessResponse(
-        'Success',
-        HttpStatus.OK,
-        'Asset Deleted Succssfully',
-      );
+      return handleSuccessResponse('Success', HttpStatus.OK, 'Asset Deleted Succssfully');
     } catch (error) {
       handlePrismaError(error);
     }
@@ -284,23 +309,26 @@ export class AssetService {
 
   async assignAsset(dto: AssignAssetDto, request: any) {
     try {
-      const asset = await this.prisma.assigned_asset.createMany({
-        data: dto.asset_id.map((x: any) => ({
-          user_id: dto.user_id,
-          asset_id: x,
-        })),
+      await this.withDatabase(async (db) => {
+        if (dto.asset_id?.length) {
+          await db.collection('assigned_asset').insertMany(
+            dto.asset_id.map((x: any) => ({
+              _id: new ObjectId(),
+              user_id: this.toOid(dto.user_id),
+              asset_id: this.toOid(x),
+              created_at: new Date(),
+              updated_at: new Date(),
+              status: true,
+            })),
+          );
+          const assetOids = dto.asset_id.map((x) => this.toOid(x)).filter(Boolean);
+          await db.collection('asset').updateMany(
+            { _id: { $in: assetOids } },
+            { $set: { assigned: true, updated_at: new Date() } },
+          );
+        }
       });
-
-      const assignAsset = await this.prisma.asset.updateMany({
-        where: {
-          id: {
-            in: dto.asset_id.map((x) => x),
-          },
-        },
-        data: {
-          assigned: true,
-        },
-      });
+      const asset = { count: dto.asset_id?.length ?? 0 };
 
       const notification: CreateNotificationDto = {
         title: 'Asset Assigned',
@@ -393,27 +421,15 @@ export class AssetService {
   }
   async removeAssignAsset(dto: any) {
     try {
-      const [asset] = await this.prisma.$transaction([
-        this.prisma.asset.update({
-          where: {
-            id: dto.id,
-          },
-          data: {
-            assigned: false,
-            assigned_confirmed: false,
-          },
-        }),
-        this.prisma.assigned_asset.delete({
-          where: {
-            asset_id: dto.id,
-          },
-        }),
-      ]);
-      return handleSuccessResponse(
-        'Unassigned Successfully',
-        HttpStatus.CREATED,
-        asset,
-      );
+      await this.withDatabase(async (db) => {
+        await db.collection('asset').updateOne(
+          { _id: this.toOid(dto.id) },
+          { $set: { assigned: false, assigned_confirmed: false, updated_at: new Date() } },
+        );
+        await db.collection('assigned_asset').deleteOne({ asset_id: this.toOid(dto.id) });
+      });
+      const asset = await this.prisma.asset.findFirst({ where: { id: dto.id } });
+      return handleSuccessResponse('Unassigned Successfully', HttpStatus.CREATED, asset);
     } catch (error) {
       handlePrismaError(error);
     }
@@ -421,21 +437,14 @@ export class AssetService {
 
   async confirmAsset(dto: any) {
     try {
-      const assignAsset = await this.prisma.asset.updateMany({
-        where: {
-          id: {
-            in: dto.asset_id.map((x) => x),
-          },
-        },
-        data: {
-          assigned_confirmed: true,
-        },
+      const assetOids = dto.asset_id.map((x) => this.toOid(x)).filter(Boolean);
+      await this.withDatabase(async (db) => {
+        await db.collection('asset').updateMany(
+          { _id: { $in: assetOids } },
+          { $set: { assigned_confirmed: true, updated_at: new Date() } },
+        );
       });
-      return handleSuccessResponse(
-        'Asset Confirmation Successfull',
-        HttpStatus.CREATED,
-        assignAsset,
-      );
+      return handleSuccessResponse('Asset Confirmation Successfull', HttpStatus.CREATED, { count: assetOids.length });
     } catch (error) {
       handlePrismaError(error);
     }
@@ -444,9 +453,22 @@ export class AssetService {
   async createAssetComplaint(dto: AssetCompliantDto, request: any) {
     try {
       let reciever_ids: string[] = [];
-      const assetComplaint = await this.prisma.asset_complaint.create({
-        data: dto,
+      const newId = new ObjectId();
+      await this.withDatabase(async (db) => {
+        await db.collection('asset_complaint').insertOne({
+          _id: newId,
+          ...(dto as any),
+          asset_id: this.toOid((dto as any).asset_id),
+          user_id: this.toOid((dto as any).user_id),
+          admin_resolved: false,
+          employee_resolved: false,
+          resolved_date: null,
+          created_at: new Date(),
+          updated_at: new Date(),
+          status: true,
+        });
       });
+      const assetComplaint = await this.prisma.asset_complaint.findFirst({ where: { id: newId.toHexString() } });
 
       try {
         const role = await this.prisma.roles.findFirst({
@@ -623,14 +645,13 @@ export class AssetService {
 
   async adminComplaintResolve(id: string, body: any, request: any) {
     try {
-      const resolveComplaint = await this.prisma.asset_complaint.update({
-        where: {
-          id: id,
-        },
-        data: {
-          admin_resolved: body.admin_resolved,
-        },
+      await this.withDatabase(async (db) => {
+        await db.collection('asset_complaint').updateOne(
+          { _id: this.toOid(id) },
+          { $set: { admin_resolved: body.admin_resolved, updated_at: new Date() } },
+        );
       });
+      const resolveComplaint = await this.prisma.asset_complaint.findFirst({ where: { id } });
 
       const notification: CreateNotificationDto = {
         title: 'Complaint Resolved',
@@ -658,20 +679,14 @@ export class AssetService {
   async employeeComplaintResolve(id: string, body: any) {
     try {
       const date = new Date();
-      const resolveComplaint = await this.prisma.asset_complaint.update({
-        where: {
-          id: id,
-        },
-        data: {
-          employee_resolved: body.employee_resolved,
-          resolved_date: date,
-        },
+      await this.withDatabase(async (db) => {
+        await db.collection('asset_complaint').updateOne(
+          { _id: this.toOid(id) },
+          { $set: { employee_resolved: body.employee_resolved, resolved_date: date, updated_at: new Date() } },
+        );
       });
-      return handleSuccessResponse(
-        'Resolved Successfully',
-        HttpStatus.CREATED,
-        resolveComplaint,
-      );
+      const resolveComplaint = await this.prisma.asset_complaint.findFirst({ where: { id } });
+      return handleSuccessResponse('Resolved Successfully', HttpStatus.CREATED, resolveComplaint);
     } catch (error) {
       handlePrismaError(error);
     }

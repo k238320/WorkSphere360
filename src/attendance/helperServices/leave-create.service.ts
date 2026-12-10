@@ -1,6 +1,22 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { MongoClient, ObjectId } from 'mongodb';
 import { CreateNotificationDto } from 'src/notification/dto/create-notificatio.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
+
+function toOid(id: string): ObjectId | null {
+  try { return new ObjectId(id); } catch { return null; }
+}
+async function withDb<T>(fn: (db: any) => Promise<T>): Promise<T> {
+  const client = new MongoClient(process.env.DATABASE_URL);
+  await client.connect();
+  try {
+    const url = new URL(process.env.DATABASE_URL);
+    const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+    return await fn(client.db(dbName));
+  } finally {
+    await client.close();
+  }
+}
 import {
   replacePlaceholders,
   sendEmail,
@@ -191,7 +207,18 @@ export class LeaveCreateService {
         startDate.setDate(startDate.getDate() + 1);
       }
 
-      await this.prisma.emp_leaves.createMany({ data: workFromHomeRecords });
+      await withDb(async (db) => {
+        await db.collection('emp_leaves').insertMany(
+          workFromHomeRecords.map((x) => ({
+            _id: new ObjectId(),
+            ...x,
+            leave_status: x.status ?? 'PENDING',
+            start_date: new Date(x.start_date),
+            end_date: new Date(x.end_date),
+            resource_id: x.resource_id ? toOid(x.resource_id) : null,
+          })),
+        );
+      });
     } else {
       const leaveEndDate = end_date ? new Date(end_date) : startDate;
       leaveEndDate.setUTCHours(0, 0, 0, 0);
@@ -255,9 +282,11 @@ export class LeaveCreateService {
       });
 
     if (!existingYearlyLeaveRecord) {
-      existingYearlyLeaveRecord = await this.prisma.yearlyLeaveRecord.create({
-        data: {
-          user_id: userId,
+      const newYlrId = new ObjectId();
+      await withDb(async (db) => {
+        await db.collection('YearlyLeaveRecord').insertOne({
+          _id: newYlrId,
+          user_id: toOid(userId),
           year: currentYear,
           total_leaves: 22,
           availed_leaves: 0,
@@ -266,24 +295,30 @@ export class LeaveCreateService {
           paternity_leaves: 0,
           maternity_leaves: 0,
           maternity_wfh_availed: 0,
-        },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+      });
+      existingYearlyLeaveRecord = await this.prisma.yearlyLeaveRecord.findFirst({
+        where: { id: newYlrId.toHexString() },
         include: { monthly_records: true },
       });
     }
 
     if (existingYearlyLeaveRecord) {
       if (+leaveTypeId == 5) {
-        await this.prisma.yearlyLeaveRecord.update({
-          where: { id: existingYearlyLeaveRecord.id },
-          data: { paternity_leaves: availed_leaves },
+        await withDb(async (db) => {
+          await db.collection('YearlyLeaveRecord').updateOne(
+            { _id: toOid(existingYearlyLeaveRecord.id) },
+            { $set: { paternity_leaves: availed_leaves, updatedAt: new Date() } },
+          );
         });
       } else if (+leaveTypeId == 6) {
-        await this.prisma.yearlyLeaveRecord.update({
-          where: { id: existingYearlyLeaveRecord.id },
-          data: {
-            maternity_leaves: availed_leaves,
-            maternity_wfh_availed: availed_wfh,
-          },
+        await withDb(async (db) => {
+          await db.collection('YearlyLeaveRecord').updateOne(
+            { _id: toOid(existingYearlyLeaveRecord.id) },
+            { $set: { maternity_leaves: availed_leaves, maternity_wfh_availed: availed_wfh, updatedAt: new Date() } },
+          );
         });
       } else {
         const total_deductions =
@@ -298,14 +333,18 @@ export class LeaveCreateService {
           availed_leaves -
           existingYearlyLeaveRecord.availed_leaves;
 
-        await this.prisma.yearlyLeaveRecord.update({
-          where: { id: existingYearlyLeaveRecord.id },
-          data: {
-            availed_leaves:
-              availed_leaves + existingYearlyLeaveRecord.availed_leaves,
-            availed_wfh,
-            remaining_leaves,
-          },
+        await withDb(async (db) => {
+          await db.collection('YearlyLeaveRecord').updateOne(
+            { _id: toOid(existingYearlyLeaveRecord.id) },
+            {
+              $set: {
+                availed_leaves: availed_leaves + existingYearlyLeaveRecord.availed_leaves,
+                availed_wfh,
+                remaining_leaves,
+                updatedAt: new Date(),
+              },
+            },
+          );
         });
       }
     }

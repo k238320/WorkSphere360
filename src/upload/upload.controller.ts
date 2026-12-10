@@ -101,15 +101,36 @@ export class UploadController {
   }
 
   @Get()
-  async getFileFromS3(@Query() query, @Res() res: Response) {
+  async getFileFromS3(@Query() query, @Res() res: any) {
     try {
       const fileBuffer = await this.uploadService.getFileFromS3(query?.path);
-      return fileBuffer;
+      const filePath: string = query?.path ?? '';
+      const filename = filePath.split('/').pop() || 'download';
+      const ext = filename.split('.').pop()?.toLowerCase();
+      const mimeTypes: Record<string, string> = {
+        pdf: 'application/pdf',
+        xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        xls: 'application/vnd.ms-excel',
+        docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        doc: 'application/msword',
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        csv: 'text/csv',
+        txt: 'text/plain',
+        zip: 'application/zip',
+      };
+      const contentType = mimeTypes[ext] ?? 'application/octet-stream';
+      res.header('Content-Type', contentType);
+      res.header('Content-Disposition', `attachment; filename="${filename}"`);
+      res.header('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.send(fileBuffer);
     } catch (err) {
-      return {
+      res.code(500).send({
         statusCode: 500,
         message: err?.message ?? err,
-      };
+      });
     }
   }
 

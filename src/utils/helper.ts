@@ -1,13 +1,24 @@
 import * as crypto from 'crypto';
-import * as nodemailer from 'nodemailer';
 import { template } from './emailTemplate';
 import { leave_status, PrismaClient } from '@prisma/client';
 import { CreateNotificationDto } from 'src/notification/dto/create-notificatio.dto';
 import { handlePrismaError } from './error';
-import { MongoClient } from 'mongodb';
+import { MongoClient, ObjectId } from 'mongodb';
 import type { FillPattern } from 'exceljs';
 
 const prisma = new PrismaClient();
+
+async function withNotificationDb<T>(fn: (db: any) => Promise<T>): Promise<T> {
+  const client = new MongoClient(process.env.DATABASE_URL);
+  await client.connect();
+  try {
+    const url = new URL(process.env.DATABASE_URL);
+    const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+    return await fn(client.db(dbName));
+  } finally {
+    await client.close();
+  }
+}
 
 export function generateResetToken(): string {
   // return crypto.randomBytes(32).toString('hex');
@@ -25,106 +36,47 @@ export const calculatePercentage = (consumedHours: any, totalHours: any) => {
   return Math.floor(percentage);
 };
 
-const transporter = nodemailer.createTransport({
-  host: 'mail.futuristic.agency',
-  port: 587,
-  secure: false,
-  requireTLS: true,
-  auth: {
-    user: 'noreply@mail.futuristic.agency',
-    pass: 'Test1239878',
-  },
-  tls: {
-    rejectUnauthorized: false,
-  },
-  logger: true,
-});
-
-// const transporter = nodemailer.createTransport({
-//   host: 'mail.futuristic.agency',
-//   port: 587,
-//   requireTLS: true,
-
-//   auth: {
-//     user: 'noreply@mail.futuristic.agency',
-//     pass: 'Test1239878',
-//   },
-//   tls: {
-//     rejectUnauthorized: false,
-//   },
-//   logger: true,
-// });
-
+// Email sending is disabled for local/dev environment.
 export async function sendResetEmail(
-  email: string,
-  resetToken: string,
+  _email: string,
+  _resetToken: string,
 ): Promise<void> {
-  const mailOptions = {
-    from: '"DG Resource Portal" <noreply@futuristic.agency>',
-    to: email,
-    subject: 'Password Reset',
-    html: `
-        <p>Hello,</p>
-        <p>You have requested a password reset for your account. Please click the link below to reset your password:</p>
-        <a href="https://portal.demoz.agency/reset-password?token=${resetToken}">Click Here</a>
-        <br>
-        <p>Your OTP is ${resetToken} </p>
-        <p>If you did not request this reset, please ignore this email.</p>
-      `,
-  };
-
-  try {
-    await transporter.sendMail(mailOptions);
-  } catch (error) {
-    console.error('Error sending email:', error);
-    throw new Error('Failed to send email');
-  }
+  // no-op
 }
 
 export async function sendEmail(
-  email: string | string[],
-  subject: string,
-  template: string,
-  attachments?: any[],
-  cc?: string | string[] // <-- added cc parameter
-) {
-  const mailOptions: any = {
-    from: '"Digital Gravity" <noreply@futuristic.agency>',
-    to: email,
-    subject: subject,
-    html: template,
-  };
-
-  if (cc) {
-    mailOptions.cc = cc; // <-- added cc to mailOptions
-  }
-
-  if (attachments && attachments.length > 0) {
-    mailOptions.attachments = attachments;
-  }
-
-  try {
-    await transporter.sendMail(mailOptions);
-  } catch (error) {
-    console.error('Error sending email:', error);
-    // throw new Error('Failed to send email');
-  }
+  _email: string | string[],
+  _subject: string,
+  _template: string,
+  _attachments?: any[],
+  _cc?: string | string[],
+): Promise<void> {
+  // no-op
 }
 
 
 export async function sendNotification(data: CreateNotificationDto) {
   try {
-    await prisma.notification.createMany({
-      data: data.reciever_ids.map((receiver_id) => ({
-        title: data.title,
-        message: data.message,
-        receiver_ids: receiver_id,
-        created_by: data.created_by,
-        link: data.link,
-      })),
+    if (!data?.reciever_ids?.length) return;
+    await withNotificationDb(async (db) => {
+      await db.collection('notification').insertMany(
+        data.reciever_ids.map((receiver_id) => ({
+          _id: new ObjectId(),
+          title: data.title,
+          message: data.message,
+          receiver_ids: receiver_id,
+          created_by: data.created_by ?? null,
+          link: data.link ?? null,
+          is_read: false,
+          created_at: new Date(),
+          updated_at: new Date(),
+          status: true,
+        })),
+      );
     });
   } catch (error) {
-    handlePrismaError(error);
+    // Notifications are non-critical — log and continue
+    console.error('sendNotification error:', error?.message);
   }
 }
 

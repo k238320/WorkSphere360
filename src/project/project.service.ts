@@ -32,6 +32,18 @@ export class ProjectService {
       : null;
   }
 
+  private async withDatabase<T>(fn: (db: any) => Promise<T>): Promise<T> {
+    const client = new MongoClient(process.env.DATABASE_URL);
+    await client.connect();
+    try {
+      const url = new URL(process.env.DATABASE_URL);
+      const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+      return await fn(client.db(dbName));
+    } finally {
+      await client.close();
+    }
+  }
+
   private async createProjectWithNativeMongo(dto: CreateProjectDto, formattedDate: Date | undefined, isSuper: boolean, requestUserId?: string) {
     const client = new MongoClient(process.env.DATABASE_URL);
     await client.connect();
@@ -320,8 +332,9 @@ export class ProjectService {
       }
 
       if (deleteProjectManagers?.length > 0) {
-        await this.prisma.project_permissions.deleteMany({
-          where: { id: { in: deleteProjectManagers.map((pm) => pm.id) } },
+        const idsToDelete = deleteProjectManagers.map((pm) => this.toObjectId(pm.id)).filter(Boolean);
+        await this.withDatabase(async (db) => {
+          await db.collection('project_permissions').deleteMany({ _id: { $in: idsToDelete } });
         });
       }
 
@@ -379,18 +392,25 @@ export class ProjectService {
         }
       }
 
-      const project = await this.prisma.project.update({
-        where: { id: id },
-        data: {
-          kickoff_date: dto.kickoff_date,
-          project_plan: dto.project_plan,
-          project_srs: dto.project_srs,
-          project_manager_details: dto.project_manager,
-          project_website: dto.project_website,
-          go_live_date: dto.go_live_date,
-          status_report: dto.status_report,
-        },
+      await this.withDatabase(async (db) => {
+        await db.collection('project').updateOne(
+          { _id: this.toObjectId(id) },
+          {
+            $set: {
+              kickoff_date: dto.kickoff_date ?? null,
+              project_plan: dto.project_plan ?? null,
+              project_srs: dto.project_srs ?? null,
+              project_manager_details: dto.project_manager ?? [],
+              project_website: dto.project_website ?? null,
+              go_live_date: dto.go_live_date ?? null,
+              status_report: dto.status_report ?? null,
+              updated_at: new Date(),
+            },
+          },
+        );
       });
+
+      const project = await this.prisma.project.findFirst({ where: { id } });
 
       for (let i = 0; i < dto?.project_manager?.length; i++) {
         const getProjectPermissionUser =
@@ -403,15 +423,19 @@ export class ProjectService {
           });
 
         if (!getProjectPermissionUser?.id) {
-          const projectPermissions =
-            await this.prisma.project_permissions.create({
-              data: {
-                project_id: id,
-                user_id: dto?.project_manager[i].id,
-                super: false,
-                is_pm: true,
-              },
+          await this.withDatabase(async (db) => {
+            await db.collection('project_permissions').insertOne({
+              _id: new ObjectId(),
+              project_id: this.toObjectId(id),
+              user_id: this.toObjectId(dto?.project_manager[i].id),
+              super: false,
+              is_pm: true,
+              is_sale: false,
+              created_at: new Date(),
+              updated_at: new Date(),
+              status: true,
             });
+          });
         }
       }
 

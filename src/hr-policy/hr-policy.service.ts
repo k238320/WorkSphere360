@@ -1,6 +1,22 @@
 import { ForbiddenException, HttpStatus, Injectable } from '@nestjs/common';
+import { MongoClient, ObjectId } from 'mongodb';
 // import { MilestonePhaseDto } from './dto/create-milestone-phase.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
+
+async function withDb<T>(fn: (db: any) => Promise<T>): Promise<T> {
+  const client = new MongoClient(process.env.DATABASE_URL);
+  await client.connect();
+  try {
+    const url = new URL(process.env.DATABASE_URL);
+    const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+    return await fn(client.db(dbName));
+  } finally {
+    await client.close();
+  }
+}
+function toOid(id: string): ObjectId | null {
+  try { return new ObjectId(id); } catch { return null; }
+}
 import { handleSuccessResponse, handlePrismaError } from 'src/utils';
 import { parseData } from 'src/utils/parseFilters';
 import { CreateHrPolicyDto } from './dto/create-hr-policy.dto';
@@ -11,9 +27,18 @@ export class HrPolicyService {
 
   async create(dto: CreateHrPolicyDto) {
     try {
-      const hrPolicy = await this.prisma.hr_policy.create({
-        data: dto,
+      const newId = new ObjectId();
+      await withDb(async (db) => {
+        await db.collection('hr_policy').insertOne({
+          _id: newId,
+          name: dto.name,
+          document_url: dto.document_url,
+          is_active: true,
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
       });
+      const hrPolicy = await this.prisma.hr_policy.findFirst({ where: { id: newId.toHexString() } });
 
       return handleSuccessResponse(
         'Hr Policy created successfully',
@@ -130,10 +155,13 @@ export class HrPolicyService {
     }
 
     try {
-      const policy = await this.prisma.hr_policy.update({
-        where: { id },
-        data: { is_active },
+      await withDb(async (db) => {
+        await db.collection('hr_policy').updateOne(
+          { _id: toOid(id) },
+          { $set: { is_active, updated_at: new Date() } },
+        );
       });
+      const policy = await this.prisma.hr_policy.findFirst({ where: { id } });
 
       return handleSuccessResponse(
         `Policy ${is_active ? 'activated' : 'deactivated'} successfully`,

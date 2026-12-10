@@ -91,6 +91,11 @@ export class AssetController {
     return this.assetService.getAssetComplaint(query);
   }
 
+  @Get('list-of-complain')
+  listOfComplain(@Query() query: any) {
+    return this.assetService.getAssetComplaint(query);
+  }
+
   @Post('admin/resolve-complaint/:id')
   adminComplaintResolve(
     @Param('id') id: string,

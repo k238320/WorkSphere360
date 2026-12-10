@@ -2,7 +2,23 @@ import { HttpException, HttpStatus, Injectable, Optional } from '@nestjs/common'
 import { InjectEntityManager } from '@nestjs/typeorm';
 import { EntityManager } from 'typeorm';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
+import { MongoClient, ObjectId } from 'mongodb';
 import { PrismaService } from 'src/prisma/prisma.service';
+
+function toOid(id: string): ObjectId | null {
+  try { return new ObjectId(id); } catch { return null; }
+}
+async function withDb<T>(fn: (db: any) => Promise<T>): Promise<T> {
+  const client = new MongoClient(process.env.DATABASE_URL);
+  await client.connect();
+  try {
+    const url = new URL(process.env.DATABASE_URL);
+    const dbName = url.pathname.replace(/^\//, '').split('?')[0] || 'dgresourcerevampdev';
+    return await fn(client.db(dbName));
+  } finally {
+    await client.close();
+  }
+}
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { handlePrismaError, handleSuccessResponse } from 'src/utils';
 import {
@@ -110,9 +126,19 @@ export class AttendanceService {
         );
 
       if (leaveRecords.length > 0) {
-        const count = await this.prisma.emp_leaves.createMany({
-          data: leaveRecords,
+        await withDb(async (db) => {
+          await db.collection('emp_leaves').insertMany(
+            leaveRecords.map((x) => ({
+              _id: new ObjectId(),
+              ...x,
+              leave_status: x.status ?? 'PENDING',
+              start_date: new Date(x.start_date),
+              end_date: new Date(x.end_date),
+              resource_id: x.resource_id ? toOid(x.resource_id) : null,
+            })),
+          );
         });
+        const count = { count: leaveRecords.length };
 
         await this.leaveCreateService.updateYearlyLeaveRecord(
           user.id,
@@ -121,8 +147,15 @@ export class AttendanceService {
           leaveTypeId,
         );
 
-        await this.prisma.emp_attendance.createMany({
-          data: attendanceRecords,
+        await withDb(async (db) => {
+          await db.collection('emp_attendance').insertMany(
+            attendanceRecords.map((x) => ({
+              _id: new ObjectId(),
+              ...x,
+              created_at: new Date(x.created_at),
+              updated_at: new Date(x.updated_at),
+            })),
+          );
         });
 
         if (count) {
